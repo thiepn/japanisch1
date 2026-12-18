@@ -20,3 +20,7 @@ The test fixture serves the exact local HTML to Chromium and uses isolated sampl
 ## Browser storage fallback
 
 Normal storage continues to use the existing MANABI key. If the origin's Web Storage quota is exceeded or access is denied, MANABI uses its own IndexedDB database when possible. The existing key and other apps' storage are not cleared. Storage commits are revision-checked; the UI waits on IndexedDB before confirming imports or pause. If both stores are blocked, export from the still-open tab. After updating, reload other MANABI tabs so older code is no longer writing to the legacy key. IndexedDB is still browser-local, not cloud sync.
+
+## English and German layout
+
+The four main destinations, wordbook, reference views, settings and protected mock overviews use one shared screen structure. Language changes keep the current destination; wordbook and reference filters are carried over, as are unchecked sections and the timer choice in mock setup. A running protected attempt keeps its original language until submission. Historical legacy sessions remain resumable with their original data and presentation.

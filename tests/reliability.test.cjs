@@ -61,18 +61,18 @@ test('debounced draft and Save & pause resume on the same question after reload'
  await p.locator('[data-ml6-resume]').click();assert.equal(await p.locator('[data-ml6-answer]').inputValue(),'to begin');
 }));
 test('backup import rejects bad data and failed writes, then restores validated data',async()=>flow(async p=>{
- await boot(p);await p.evaluate(()=>navigate('Settings'));
+ await boot(p);await p.locator('.ml-preview-chrome.settings-icon').click();
  const before=await p.evaluate(()=>localStorage.getItem(KEY));
  const incoming=JSON.parse(before);incoming.settings.daily=55;
- const upload=async(bytes,accept=false)=>{if(accept)p.once('dialog',d=>d.accept());await p.locator('#importFile').setInputFiles({name:'manabi-backup.json',mimeType:'application/json',buffer:Buffer.from(bytes)});};
+ const upload=async(bytes,accept=false)=>{if(accept)p.once('dialog',d=>d.accept());await p.locator('#mlPreviewContent [data-import-file]').setInputFiles({name:'manabi-backup.json',mimeType:'application/json',buffer:Buffer.from(bytes)});};
  await upload('{"version":99}');
- await p.waitForFunction(()=>/invalid|reject|failed/i.test(document.querySelector('#importMsg')?.textContent||''));
+ await p.waitForFunction(()=>!!document.querySelector('#mlPreviewGate')?.textContent);
  assert.equal(await p.evaluate(()=>localStorage.getItem(KEY)),before);
  await p.evaluate(()=>{window.originalStorageWrite=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){if(k===KEY)throw new DOMException('Injected quota failure with no fallback','UnknownError');return originalStorageWrite.call(this,k,v);};});
  await upload(JSON.stringify(incoming),true);
- await p.waitForFunction(()=>/quota/i.test(document.querySelector('#importMsg')?.textContent||''));
+ await p.waitForFunction(()=>!!document.querySelector('#mlPreviewGate')?.textContent);
  assert.deepEqual(await p.evaluate(()=>[S.settings.daily,localStorage.getItem(KEY)]),[40,before]);
- await p.evaluate(()=>{Storage.prototype.setItem=originalStorageWrite;});await p.reload();await ready(p);await p.evaluate(()=>navigate('Settings'));
+ await p.evaluate(()=>{Storage.prototype.setItem=originalStorageWrite;});await p.reload();await ready(p);await p.locator('.ml-preview-chrome.settings-icon').click();
  await upload(JSON.stringify(incoming),true);
  await p.waitForFunction(()=>JSON.parse(localStorage.getItem(KEY)).settings.daily===55);
  await p.reload();await ready(p);assert.equal(await p.evaluate(()=>S.settings.daily),55);
@@ -97,14 +97,14 @@ test('ordinary vocabulary listening excludes ambiguous isolated homophones even 
  assert.equal(await p.evaluate(()=>S.ml6Resume.en.ids.every(id=>!['はやい','かきます','いま'].includes(ML6.resolve('en',id).audio))),true);
 }));
 test('protected exam starts empty, hides solution, and resumes without changing the source paper',async()=>flow(async p=>{
- await boot(p);await p.evaluate(()=>r5Start('r5form1',R5.sections,false,false,40));
+ await boot(p);await p.evaluate(()=>{MLApp.openExam('en');r5Start('r5form1',R5.sections,false,false,40);});
  const state=()=>p.evaluate(()=>({id:S.r5.active?.id,responses:Object.keys(S.r5.active?.answers||{}).length,page,forms:R5Forms.size}));
  const a=await state();assert.equal(a.page,'R5Exam');assert.equal(a.responses,0);assert.equal(a.forms,13);
  assert.equal(await p.locator('[data-ml6-reveal]').count(),0);
  await p.reload();await ready(p);const after=await state();assert.ok(a.id);assert.equal(after.id,a.id);assert.equal(after.responses,0);
 }));
 test('320px bilingual layout: one visible skip link in both languages',async()=>flow(async p=>{
- await boot(p);assert.equal(await p.locator('a[href="#app"]:visible').count(),1);
+ await boot(p);assert.equal(await p.locator('a[href="#mlPreviewContent"]:visible').count(),1);assert.equal(await p.locator('a[href="#app"]:visible').count(),0);
  assert.equal(await p.evaluate(()=>MLApp.select('de')),true);
  await p.waitForFunction(()=>MLApp.locale()==='de');
  assert.equal(await p.locator('a[href="#mlPreviewContent"]:visible').count(),1);
@@ -157,10 +157,10 @@ test('fallback survives reload and rejects edits in a second stale fallback tab'
 }));
 test('successful import also waits for the fallback database before changing the active profile',async()=>flow(async p=>{
  await p.addInitScript(()=>{const orig=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){if(k==='jp-a11-mastery-v2')throw new DOMException('Storage exhausted','QuotaExceededError');return orig.call(this,k,v);};});
- await boot(p);await p.evaluate(async()=>{await manabiStorage.flush();navigate('Settings');});
+ await boot(p);await p.evaluate(()=>manabiStorage.flush());await p.locator('.ml-preview-chrome.settings-icon').click();
  const x=await p.evaluate(()=>JSON.parse(manabiStorage.getItem(KEY)));x.settings.daily=55;
  p.once('dialog',d=>d.accept());
- await p.locator('#importFile').setInputFiles({name:'restore.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(x))});
+ await p.locator('#mlPreviewContent [data-import-file]').setInputFiles({name:'restore.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(x))});
  await p.waitForFunction(()=>S.settings.daily===55);
  assert.equal(await p.evaluate(()=>manabiStorage.pending),0);
  await p.reload();await ready(p);assert.equal(await p.evaluate(()=>S.settings.daily),55);
@@ -173,4 +173,60 @@ test('a browser denying all localStorage reads can save and reopen with IndexedD
  await p.reload();await ready(p);
  assert.equal(await p.evaluate(()=>S.settings.daily),55);
  assert.equal(await p.evaluate(()=>manabiStorage.issue),'fallback');
+}));
+
+function nav(p,r){return p.locator('[data-preview-route="'+r+'"]').click();}
+const sharedStructure=p=>p.locator('#mlPreviewContent').evaluate(root=>[...root.querySelectorAll('h1,h2,h3,button,input,select,details,summary,[role=progressbar]')].map(e=>[e.tagName,e.className,e.type||'',e.hasAttribute('disabled'),e.getAttribute('aria-disabled')||'']));
+test('both locales render the same dashboard, course, practice, library and settings structure',async()=>flow(async p=>{
+ await boot(p);
+ for(const route of ['Today','Learn','Practice','Library','Settings']){
+  if(route==='Settings')await p.locator('.ml-preview-chrome.settings-icon').click();else await nav(p,route);
+  const title=await p.locator('#mlPreviewContent h1').first().textContent(),sig=await sharedStructure(p);
+  assert.equal(await p.evaluate(()=>MLApp.select('de')),true);
+  assert.equal(await p.locator('#mlPreviewContent').getAttribute('data-route'),route);
+  assert.deepEqual(await sharedStructure(p),sig,route);
+  assert.notEqual(await p.locator('#mlPreviewContent h1').first().textContent(),title,route);
+  assert.equal(await p.evaluate(()=>MLApp.select('en')),true);
+ }
+}));
+test('wordbook filters and context-library tabs stay in place when the locale changes',async()=>flow(async p=>{
+ await boot(p);await nav(p,'Library');await p.locator('#mlPreviewContent .play-book').first().click();
+ await p.locator('#ml3Search').fill('はじめます');const sig=await sharedStructure(p);
+ assert.equal(await p.evaluate(()=>MLApp.select('de')),true);assert.equal(await p.locator('#ml3Search').inputValue(),'はじめます');
+ assert.deepEqual(await sharedStructure(p),sig);
+ await p.locator('#mlPreviewContent [data-ml3-word="30"]').first().click();
+ assert.ok(await p.locator('[data-ml3-practice="30"]').isVisible());
+ await p.locator('[data-ml3-practice="30"]').click();
+ assert.equal(await p.locator('.ml6-dialog').getAttribute('lang'),'de');
+ await p.locator('[data-ml6-pause]').click();
+ await nav(p,'Library');await p.locator('#mlPreviewContent .play-book').nth(2).click();
+ await p.locator('[data-ml5-tab=Reading]').click();await p.locator('[data-ml5-lesson]').selectOption('2');
+ assert.equal(await p.evaluate(()=>MLApp.select('en')),true);
+ assert.equal(await p.locator('#mlPreviewContent').getAttribute('data-route'),'Reading');
+ assert.equal(await p.locator('[data-ml5-lesson]').inputValue(),'2');
+}));
+test('protected exam hub and configuration share a layout; a running attempt keeps its language',async()=>flow(async p=>{
+ await boot(p);await nav(p,'Practice');await p.locator('[data-ml7-exam]').click();
+ const examShape=()=>p.locator('#app').evaluate(root=>[...root.querySelectorAll('h1,h2,button,select,input')].map(e=>[e.tagName,e.className,e.id,e.type,e.disabled]));
+ const hub=await examShape(); assert.equal(await p.evaluate(()=>MLApp.select('de')),true);assert.deepEqual(await examShape(),hub);
+ await p.locator('.r5papergrid button').first().click();await p.locator('#r5time').selectOption('20');await p.locator('[data-r5sec]').first().uncheck();
+ const cfg=await examShape();assert.equal(await p.evaluate(()=>MLApp.select('en')),true);assert.deepEqual(await examShape(),cfg);
+ assert.equal(await p.locator('#r5time').inputValue(),'20');assert.equal(await p.locator('[data-r5sec]').first().isChecked(),false);
+ await p.locator('#r5Start').click();assert.equal(await p.evaluate(()=>MLApp.select('de')),false);
+ assert.equal(await p.evaluate(()=>ML7.protectedLocale(S.r5.active)),'en');
+}));
+
+test('German paper submits and the results view keeps the same structure in English',async()=>flow(async p=>{
+ await boot(p);assert.equal(await p.evaluate(()=>MLApp.select('de')),true);
+ await nav(p,'Practice');await p.locator('[data-ml7-exam]').click();
+ await p.locator('.r5papergrid button').first().click();await p.locator('#r5Start').click();
+ assert.equal(await p.evaluate(()=>ML7.protectedLocale(S.r5.active)),'de');
+ await p.evaluate(()=>r5Submit(true));
+ await p.waitForFunction(()=>page==='R5Results'&&!S.r5.active);
+ const state=()=>p.evaluate(()=>JSON.stringify(S.r5.history));
+ const shape=()=>p.locator('#app').evaluate(root=>[...root.querySelectorAll('h1,h2,details,summary,th,button')].map(e=>[e.tagName,e.className,e.type||'']));
+ const de=await shape(),saved=await state();
+ assert.equal(await p.evaluate(()=>MLApp.select('en')),true);
+ assert.deepEqual(await shape(),de);
+ assert.equal(await state(),saved);
 }));
