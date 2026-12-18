@@ -1,0 +1,123 @@
+const test=require('node:test'),assert=require('node:assert/strict');
+const fs=require('node:fs'),http=require('node:http'),crypto=require('node:crypto'),vm=require('node:vm');
+const createRequire=require('node:module').createRequire;
+const dep=process.env.MANABI_TEST_DEPS?createRequire(process.env.MANABI_TEST_DEPS):require;
+const {chromium}=dep('playwright-core');
+const html=fs.readFileSync(process.env.MANABI_HTML||'index.html','utf8');
+let server,browser,base;
+test.before(async()=>{
+ const portable=process.env.CHROMIUM_PATH?null:dep('@sparticuz/chromium').default;
+ browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||await portable.executablePath(),headless:true,args:portable?.args.filter(x=>x!=='--single-process')||[]});
+ server=http.createServer((q,r)=>{if(q.url!=='/')return r.writeHead(404).end();r.writeHead(200,{'Content-Type':'text/html; charset=utf-8'}).end(html);});
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));base='http://127.0.0.1:'+server.address().port+'/';
+});
+test.after(async()=>{await browser?.close();if(server)await new Promise(ok=>server.close(ok));});
+async function flow(fn,options={}){
+ const c=await browser.newContext(options);
+ try{const p=await c.newPage();const errors=[];p.on('pageerror',e=>errors.push(e.message));await fn(p,c);assert.deepEqual(errors,[]);}finally{await c.close();}
+}
+const boot=p=>p.goto(base);
+test('all executable scripts parse; authored curriculum and protected papers are byte-identical',()=>{
+ let count=0;const hashes={r15protected:'880c073f319066cba77f7ad5709c8ac33b2de5c21b18f363c327ea339ba7ce4b',r5data:'a77f67c061b0147318b78e1446c157685fe83a2c2c3bd03aeea6a99137c337bf',data:'077e5524c7d4826599199ae9b3b54a3ec9ac7ea138f88f442a8a9bcdbce20a6f'};
+ for(const [,attributes,body] of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)){
+  if(attributes.includes('application/json')){const id=/id="([^"]+)"/.exec(attributes)[1];assert.equal(crypto.createHash('sha256').update(body).digest('hex'),hashes[id],id);delete hashes[id];}
+  else {new vm.Script(body);count++;}
+ }
+ assert.equal(count,21);assert.deepEqual(hashes,{});
+});
+test('reviewed EN and DE glosses accept individual answers without cross-sense matching',async()=>flow(async p=>{
+ await boot(p);const result=await p.evaluate(()=>{
+ const g=(l,id,a,dir='recognition')=>ML6.grade(ML6.vocabularyQuestion(l,id,dir),a);
+ return [g('en',30,'to begin'),g('en',64,'can do'),g('en',70,'I'),g('de',20,'Klassenzimmer'),g('de',70,'mir'),g('en',150,'early'),g('de',248,'schnell'),g('en',229,'to draw'),g('de',749,'schreiben'),g('en',30,'to begin','production'),g('en',30,'はじめます','production')];});
+ assert.deepEqual(result,[true,true,true,true,true,false,false,false,false,false,true]);
+}));
+test('grading in the practice dialog commits the answer once and survives reload',async()=>flow(async p=>{
+ await boot(p);
+ assert.equal(await p.evaluate(()=>ML6.openQueue('en',['v30:recognition'])),true);
+ await p.locator('[data-ml6-answer]').fill('to begin');await p.locator('[data-ml6-check]').click();
+ assert.match(await p.locator('[data-ml6-feedback]').innerText(),/correct/i);
+ const n=()=>p.evaluate(()=>Object.values(JSON.parse(localStorage.getItem(KEY)).ml.evidence.en).filter(x=>x.subject==='v30:recognition'&&x.ok).length);
+ await p.waitForFunction(()=>Object.values(JSON.parse(localStorage.getItem(KEY)).ml.evidence.en).some(x=>x.subject==='v30:recognition'&&x.ok));
+ assert.equal(await n(),1);await p.reload();assert.equal(await n(),1);
+}));
+test('a stale tab cannot overwrite the other tab or start a misleading session',async()=>flow(async(p,c)=>{
+ await boot(p);const q=await c.newPage();await boot(q);
+ await p.evaluate(()=>{S.settings.daily=55;save();});
+ await q.evaluate(()=>{S.settings.newWords=8;save();});
+ assert.equal(await q.evaluate(()=>ML6.openQueue('en',['v30:recognition'])),false);
+ assert.match(await q.locator('#manabiStorageConflict').textContent(),/Reload/);
+ assert.equal(await p.evaluate(()=>JSON.parse(localStorage.getItem(KEY)).settings.daily),55);
+ assert.equal(await p.evaluate(()=>JSON.parse(localStorage.getItem(KEY)).settings.newWords),15);
+ await q.reload();await q.evaluate(()=>{S.settings.newWords=8;save();});
+ assert.deepEqual(await p.evaluate(()=>{const s=JSON.parse(localStorage.getItem(KEY)).settings;return [s.daily,s.newWords];}),[55,8]);
+}));
+test('debounced draft and Save & pause resume on the same question after reload',async()=>flow(async p=>{
+ await boot(p);assert.equal(await p.evaluate(()=>ML6.openQueue('en',['v30:recognition','v64:recognition'])),true);
+ await p.locator('[data-ml6-answer]').fill('to begin');
+ await p.waitForFunction(()=>JSON.parse(localStorage.getItem(KEY)).ml6Resume?.en?.draft==='to begin');
+ await p.locator('[data-ml6-pause]').click();
+ await p.waitForFunction(()=>!document.querySelector('.ml6-dialog[open]'));await p.reload();
+ await p.evaluate(()=>ML6.open('en'));assert.match(await p.locator('.ml6-dialog').innerText(),/same language/i);
+ await p.locator('[data-ml6-resume]').click();assert.equal(await p.locator('[data-ml6-answer]').inputValue(),'to begin');
+}));
+test('backup import rejects bad data and failed writes, then restores validated data',async()=>flow(async p=>{
+ await boot(p);await p.evaluate(()=>navigate('Settings'));
+ const before=await p.evaluate(()=>localStorage.getItem(KEY));
+ const incoming=JSON.parse(before);incoming.settings.daily=55;
+ const upload=async(bytes,accept=false)=>{if(accept)p.once('dialog',d=>d.accept());await p.locator('#importFile').setInputFiles({name:'manabi-backup.json',mimeType:'application/json',buffer:Buffer.from(bytes)});};
+ await upload('{"version":99}');
+ await p.waitForFunction(()=>/invalid|reject|failed/i.test(document.querySelector('#importMsg')?.textContent||''));
+ assert.equal(await p.evaluate(()=>localStorage.getItem(KEY)),before);
+ await p.evaluate(()=>{window.originalStorageWrite=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){if(k===KEY)throw new DOMException('Injected quota failure','QuotaExceededError');return originalStorageWrite.call(this,k,v);};});
+ await upload(JSON.stringify(incoming),true);
+ await p.waitForFunction(()=>/quota/i.test(document.querySelector('#importMsg')?.textContent||''));
+ assert.deepEqual(await p.evaluate(()=>[S.settings.daily,localStorage.getItem(KEY)]),[40,before]);
+ await p.evaluate(()=>{Storage.prototype.setItem=originalStorageWrite;});
+ await upload(JSON.stringify(incoming),true);
+ await p.waitForFunction(()=>JSON.parse(localStorage.getItem(KEY)).settings.daily===55);
+ await p.reload();assert.equal(await p.evaluate(()=>S.settings.daily),55);
+}));
+test('no local voice: ordinary listening cannot start and general practice queues text',async()=>flow(async p=>{
+ await p.addInitScript(()=>Object.defineProperty(SpeechSynthesis.prototype,'getVoices',{value:()=>[],configurable:true}));
+ await boot(p);assert.equal(await p.evaluate(()=>ML6.open('en')),true);
+ await p.locator('[data-ml6-mode]').selectOption('listening');
+ assert.equal(await p.locator('[data-ml6-start]').isDisabled(),true);
+ assert.match(await p.locator('[data-ml6-count]').textContent(),/not assessed/);
+ await p.locator('[data-ml6-mode]').selectOption('static');
+ await p.locator('[data-ml6-start]').click();
+ assert.equal(await p.evaluate(()=>S.ml6Resume.en.ids.every(id=>!ML6.resolve('en',id).audio)),true);
+}));
+test('ordinary vocabulary listening excludes ambiguous isolated homophones even if a voice is available',async()=>flow(async p=>{
+ await p.addInitScript(()=>{Object.defineProperty(SpeechSynthesis.prototype,'getVoices',{value:()=>[{lang:'ja-JP',localService:true,name:'Test voice'}],configurable:true}); Math.random=()=>0.5;});
+ await boot(p);assert.equal(await p.evaluate(()=>ML6.open('en')),true);
+ await p.locator('[data-ml6-mode]').selectOption('listening');
+ let n=await p.evaluate(()=>ML6.collect('en','listening').length);
+ assert.match(await p.locator('[data-ml6-count]').textContent(),new RegExp(String(n-6)));
+ await p.locator('[data-ml6-start]').click();
+ assert.equal(await p.evaluate(()=>S.ml6Resume.en.ids.every(id=>!['はやい','かきます','いま'].includes(ML6.resolve('en',id).audio))),true);
+}));
+test('protected exam starts empty, hides solution, and resumes without changing the source paper',async()=>flow(async p=>{
+ await boot(p);await p.evaluate(()=>r5Start('r5form1',R5.sections,false,false,40));
+ const state=()=>p.evaluate(()=>({id:S.r5.active?.id,responses:Object.keys(S.r5.active?.answers||{}).length,page,forms:R5Forms.size}));
+ const a=await state();assert.equal(a.page,'R5Exam');assert.equal(a.responses,0);assert.equal(a.forms,13);
+ assert.equal(await p.locator('[data-ml6-reveal]').count(),0);
+ await p.reload();const after=await state();assert.ok(a.id);assert.equal(after.id,a.id);assert.equal(after.responses,0);
+}));
+test('320px bilingual layout: one visible skip link in both languages',async()=>flow(async p=>{
+ await boot(p);assert.equal(await p.locator('a[href="#app"]:visible').count(),1);
+ assert.equal(await p.evaluate(()=>MLApp.select('de')),true);
+ await p.waitForFunction(()=>MLApp.locale()==='de');
+ assert.equal(await p.locator('a[href="#mlPreviewContent"]:visible').count(),1);
+ assert.equal(await p.locator('a[href="#app"]:visible').count(),0);
+ assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+ assert.equal(await p.evaluate(()=>MLApp.select('en')),true);
+},{viewport:{width:320,height:780},isMobile:true,hasTouch:true}));
+
+test('a saved ambiguous audio item can be skipped without earning or losing mastery',async()=>flow(async p=>{
+ await boot(p);assert.equal(await p.evaluate(()=>ML6.openQueue('en',['v150:listening','v30:recognition'])),true);
+ assert.match(await p.locator('[data-ml6-audio]').textContent(),/more than one meaning/);
+ assert.equal(await p.locator('[data-ml6-check]').isDisabled(),true);
+ assert.equal(await p.locator('[data-ml6-play]').isDisabled(),true);
+ await p.locator('[data-ml6-skip]').click();
+ assert.deepEqual(await p.evaluate(()=>[S.ml6Resume.en.index,S.ml6Resume.en.skipped,Object.values(S.ml.evidence.en).filter(e=>e.subject==='v150:listening').length]),[1,1,0]);
+}));

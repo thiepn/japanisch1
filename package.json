@@ -1,0 +1,6 @@
+{
+  "name":"manabi-progress-reliability",
+  "private":true,
+  "scripts":{"test":"node --test tests/reliability.test.cjs"},
+  "devDependencies":{"@sparticuz/chromium":"158.0.1","playwright-core":"1.66.1"}
+}
