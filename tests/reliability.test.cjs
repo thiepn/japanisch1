@@ -16,14 +16,14 @@ async function flow(fn,options={}){
  const c=await browser.newContext(options);
  try{const p=await c.newPage();const errors=[];p.on('pageerror',e=>errors.push(e.message));await fn(p,c);assert.deepEqual(errors,[]);}finally{await c.close();}
 }
-const boot=p=>p.goto(base);
+const ready=p=>p.waitForFunction(()=>document.documentElement.dataset.manabiReady==='true');const boot=async p=>{await p.goto(base);await ready(p);};
 test('all executable scripts parse; authored curriculum and protected papers are byte-identical',()=>{
  let count=0;const hashes={r15protected:'880c073f319066cba77f7ad5709c8ac33b2de5c21b18f363c327ea339ba7ce4b',r5data:'a77f67c061b0147318b78e1446c157685fe83a2c2c3bd03aeea6a99137c337bf',data:'077e5524c7d4826599199ae9b3b54a3ec9ac7ea138f88f442a8a9bcdbce20a6f'};
  for(const [,attributes,body] of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)){
   if(attributes.includes('application/json')){const id=/id="([^"]+)"/.exec(attributes)[1];assert.equal(crypto.createHash('sha256').update(body).digest('hex'),hashes[id],id);delete hashes[id];}
   else {new vm.Script(body);count++;}
  }
- assert.equal(count,21);assert.deepEqual(hashes,{});
+ assert.equal(count,22);assert.deepEqual(hashes,{});
 });
 test('reviewed EN and DE glosses accept individual answers without cross-sense matching',async()=>flow(async p=>{
  await boot(p);const result=await p.evaluate(()=>{
@@ -38,7 +38,7 @@ test('grading in the practice dialog commits the answer once and survives reload
  assert.match(await p.locator('[data-ml6-feedback]').innerText(),/correct/i);
  const n=()=>p.evaluate(()=>Object.values(JSON.parse(localStorage.getItem(KEY)).ml.evidence.en).filter(x=>x.subject==='v30:recognition'&&x.ok).length);
  await p.waitForFunction(()=>Object.values(JSON.parse(localStorage.getItem(KEY)).ml.evidence.en).some(x=>x.subject==='v30:recognition'&&x.ok));
- assert.equal(await n(),1);await p.reload();assert.equal(await n(),1);
+ assert.equal(await n(),1);await p.reload();await ready(p);assert.equal(await n(),1);
 }));
 test('a stale tab cannot overwrite the other tab or start a misleading session',async()=>flow(async(p,c)=>{
  await boot(p);const q=await c.newPage();await boot(q);
@@ -48,7 +48,7 @@ test('a stale tab cannot overwrite the other tab or start a misleading session',
  assert.match(await q.locator('#manabiStorageConflict').textContent(),/Reload/);
  assert.equal(await p.evaluate(()=>JSON.parse(localStorage.getItem(KEY)).settings.daily),55);
  assert.equal(await p.evaluate(()=>JSON.parse(localStorage.getItem(KEY)).settings.newWords),15);
- await q.reload();await q.evaluate(()=>{S.settings.newWords=8;save();});
+ await q.reload();await ready(q);await q.evaluate(()=>{S.settings.newWords=8;save();});
  assert.deepEqual(await p.evaluate(()=>{const s=JSON.parse(localStorage.getItem(KEY)).settings;return [s.daily,s.newWords];}),[55,8]);
 }));
 test('debounced draft and Save & pause resume on the same question after reload',async()=>flow(async p=>{
@@ -56,7 +56,7 @@ test('debounced draft and Save & pause resume on the same question after reload'
  await p.locator('[data-ml6-answer]').fill('to begin');
  await p.waitForFunction(()=>JSON.parse(localStorage.getItem(KEY)).ml6Resume?.en?.draft==='to begin');
  await p.locator('[data-ml6-pause]').click();
- await p.waitForFunction(()=>!document.querySelector('.ml6-dialog[open]'));await p.reload();
+ await p.waitForFunction(()=>!document.querySelector('.ml6-dialog[open]'));await p.reload();await ready(p);
  await p.evaluate(()=>ML6.open('en'));assert.match(await p.locator('.ml6-dialog').innerText(),/same language/i);
  await p.locator('[data-ml6-resume]').click();assert.equal(await p.locator('[data-ml6-answer]').inputValue(),'to begin');
 }));
@@ -68,14 +68,14 @@ test('backup import rejects bad data and failed writes, then restores validated 
  await upload('{"version":99}');
  await p.waitForFunction(()=>/invalid|reject|failed/i.test(document.querySelector('#importMsg')?.textContent||''));
  assert.equal(await p.evaluate(()=>localStorage.getItem(KEY)),before);
- await p.evaluate(()=>{window.originalStorageWrite=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){if(k===KEY)throw new DOMException('Injected quota failure','QuotaExceededError');return originalStorageWrite.call(this,k,v);};});
+ await p.evaluate(()=>{window.originalStorageWrite=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){if(k===KEY)throw new DOMException('Injected quota failure with no fallback','UnknownError');return originalStorageWrite.call(this,k,v);};});
  await upload(JSON.stringify(incoming),true);
  await p.waitForFunction(()=>/quota/i.test(document.querySelector('#importMsg')?.textContent||''));
  assert.deepEqual(await p.evaluate(()=>[S.settings.daily,localStorage.getItem(KEY)]),[40,before]);
- await p.evaluate(()=>{Storage.prototype.setItem=originalStorageWrite;});
+ await p.evaluate(()=>{Storage.prototype.setItem=originalStorageWrite;});await p.reload();await ready(p);await p.evaluate(()=>navigate('Settings'));
  await upload(JSON.stringify(incoming),true);
  await p.waitForFunction(()=>JSON.parse(localStorage.getItem(KEY)).settings.daily===55);
- await p.reload();assert.equal(await p.evaluate(()=>S.settings.daily),55);
+ await p.reload();await ready(p);assert.equal(await p.evaluate(()=>S.settings.daily),55);
 }));
 test('no local voice: ordinary listening cannot start and general practice queues text',async()=>flow(async p=>{
  await p.addInitScript(()=>Object.defineProperty(SpeechSynthesis.prototype,'getVoices',{value:()=>[],configurable:true}));
@@ -101,7 +101,7 @@ test('protected exam starts empty, hides solution, and resumes without changing 
  const state=()=>p.evaluate(()=>({id:S.r5.active?.id,responses:Object.keys(S.r5.active?.answers||{}).length,page,forms:R5Forms.size}));
  const a=await state();assert.equal(a.page,'R5Exam');assert.equal(a.responses,0);assert.equal(a.forms,13);
  assert.equal(await p.locator('[data-ml6-reveal]').count(),0);
- await p.reload();const after=await state();assert.ok(a.id);assert.equal(after.id,a.id);assert.equal(after.responses,0);
+ await p.reload();await ready(p);const after=await state();assert.ok(a.id);assert.equal(after.id,a.id);assert.equal(after.responses,0);
 }));
 test('320px bilingual layout: one visible skip link in both languages',async()=>flow(async p=>{
  await boot(p);assert.equal(await p.locator('a[href="#app"]:visible').count(),1);
@@ -120,4 +120,57 @@ test('a saved ambiguous audio item can be skipped without earning or losing mast
  assert.equal(await p.locator('[data-ml6-play]').isDisabled(),true);
  await p.locator('[data-ml6-skip]').click();
  assert.deepEqual(await p.evaluate(()=>[S.ml6Resume.en.index,S.ml6Resume.en.skipped,Object.values(S.ml.evidence.en).filter(e=>e.subject==='v150:listening').length]),[1,1,0]);
+}));
+
+test('MANABI survives an actually full shared localStorage without removing other app data',async()=>flow(async p=>{
+ await boot(p);
+ const before=await p.evaluate(()=>{
+  S.settings.daily=55;save();
+  const original=localStorage.getItem(KEY);
+  // Fill the real Chromium per-origin quota with a sibling app key.
+  let lo=0,hi=5500000;
+  while(lo<hi){const mid=Math.ceil((lo+hi)/2);try{localStorage.setItem('test-other-app','x'.repeat(mid));lo=mid;}catch(e){if(e.name!=='QuotaExceededError')throw e;hi=mid-1;}}
+  localStorage.setItem('test-other-app','x'.repeat(lo));
+  return {original, bytes:lo};
+ });
+ assert.ok(before.bytes>1000000);
+ await p.evaluate(async()=>{S.drafts['1']='New journal draft '.repeat(60);save();await manabiStorage.flush();});
+ assert.equal(await p.evaluate(()=>manabiStorage.issue),'fallback');
+ assert.equal(await p.evaluate(()=>localStorage.getItem(KEY)),before.original);
+ assert.equal(await p.evaluate(()=>localStorage.getItem('test-other-app').length),before.bytes);
+ await p.reload();await ready(p);
+ assert.equal(await p.evaluate(()=>S.settings.daily),55);
+ assert.match(await p.evaluate(()=>S.drafts['1']),/^New journal draft/);
+ assert.equal(await p.evaluate(()=>localStorage.getItem('test-other-app').length),before.bytes);
+ assert.match(await p.locator('#storageStatus').textContent(),/browser database/i);
+}));
+test('fallback survives reload and rejects edits in a second stale fallback tab',async()=>flow(async(p,c)=>{
+ await p.addInitScript(()=>{const storage=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){if(k==='jp-a11-mastery-v2')throw new DOMException('Injected storage limit','QuotaExceededError');return storage.call(this,k,v);};});
+ await boot(p);await p.evaluate(async()=>{S.settings.daily=55;save();await manabiStorage.flush();});
+ const q=await c.newPage();await boot(q);
+ assert.equal(await q.evaluate(()=>S.settings.daily),55);
+ await p.evaluate(async()=>{S.settings.daily=60;save();await manabiStorage.flush();});
+ await q.evaluate(async()=>{S.settings.newWords=8;save();try{await manabiStorage.flush();}catch(_){}});
+ await q.waitForSelector('#manabiStorageConflict');
+ await q.reload();await ready(q);
+ assert.deepEqual(await q.evaluate(()=>[S.settings.daily,S.settings.newWords]),[60,15]);
+}));
+test('successful import also waits for the fallback database before changing the active profile',async()=>flow(async p=>{
+ await p.addInitScript(()=>{const orig=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){if(k==='jp-a11-mastery-v2')throw new DOMException('Storage exhausted','QuotaExceededError');return orig.call(this,k,v);};});
+ await boot(p);await p.evaluate(async()=>{await manabiStorage.flush();navigate('Settings');});
+ const x=await p.evaluate(()=>JSON.parse(manabiStorage.getItem(KEY)));x.settings.daily=55;
+ p.once('dialog',d=>d.accept());
+ await p.locator('#importFile').setInputFiles({name:'restore.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(x))});
+ await p.waitForFunction(()=>S.settings.daily===55);
+ assert.equal(await p.evaluate(()=>manabiStorage.pending),0);
+ await p.reload();await ready(p);assert.equal(await p.evaluate(()=>S.settings.daily),55);
+}));
+
+test('a browser denying all localStorage reads can save and reopen with IndexedDB',async()=>flow(async p=>{
+ await p.addInitScript(()=>Object.defineProperty(window,'localStorage',{configurable:true,get(){throw new DOMException('Disabled by test','SecurityError');}}));
+ await boot(p);
+ await p.evaluate(async()=>{S.settings.daily=55;save();await manabiStorage.flush();});
+ await p.reload();await ready(p);
+ assert.equal(await p.evaluate(()=>S.settings.daily),55);
+ assert.equal(await p.evaluate(()=>manabiStorage.issue),'fallback');
 }));

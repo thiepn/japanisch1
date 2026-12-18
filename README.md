@@ -16,3 +16,7 @@ npm test
 ```
 
 The test fixture serves the exact local HTML to Chromium and uses isolated sample state. Portable Chromium is bundled as a development dependency for Linux, or set `CHROMIUM_PATH` to an installed browser executable. Test coverage includes storage write failure, two-tab progress conflicts, non-audio practice, mocked voice discovery, and mock resumption. It does not certify playback quality on a physical device or complete linguistic coverage of all prompts.
+
+## Browser storage fallback
+
+Normal storage continues to use the existing MANABI key. If the origin's Web Storage quota is exceeded or access is denied, MANABI uses its own IndexedDB database when possible. The existing key and other apps' storage are not cleared. Storage commits are revision-checked; the UI waits on IndexedDB before confirming imports or pause. If both stores are blocked, export from the still-open tab. After updating, reload other MANABI tabs so older code is no longer writing to the legacy key. IndexedDB is still browser-local, not cloud sync.
